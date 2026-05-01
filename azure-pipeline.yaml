@@ -1,0 +1,104 @@
+trigger:
+  branches:
+    include:
+      - staging
+
+stages:
+  - stage: Build
+    displayName: 'Build Stage'
+    jobs:
+      - job: Build
+        pool:
+          name: Default
+          demands:
+            - Agent.Name -equals stage-cuckoo
+        steps:
+          - checkout: self
+
+          - task: AzureKeyVault@2
+            inputs:
+              azureSubscription: 'stage-cuckoo'
+              KeyVaultName: 'stage-cuckoo-key-vault'
+              SecretsFilter: '*'
+              RunAsPreJob: true
+
+          - task: CmdLine@2
+            displayName: 'Create .env file with all environment variables'
+            inputs:
+              script: |
+                echo DATABASE_URL=$(postgres-database-url) >> .env
+                echo SESSION_SECRET=$(session-secret) >> .env
+                echo USE_AZURE_OPENAI=$(use-azure-openai) >> .env
+                echo AZURE_OPENAI_API_KEY=$(azure-openai-api-key) >> .env
+                echo AZURE_OPENAI_ENDPOINT=$(azure-openai-endpoint) >> .env
+                echo AZURE_OPENAI_DEPLOYMENT_NAME=$(azure-openai-deployment-name) >> .env
+                echo AZURE_OPENAI_EMBEDDING_DEPLOYMENT=$(azure-openai-embedding-deployment) >> .env
+                echo AZURE_OPENAI_API_VERSION=$(azure-openai-api-version) >> .env
+                echo AZURE_GATEWAY_ENDPOINT=$(azure-gateway-endpoint) >> .env
+                echo AZURE_MANAGED_IDENTITY_CLIENT_ID=$(azure-managed-identity-client-id) >> .env
+                echo AZURE_TOKEN_RESOURCE_URL=$(azure-token-resource-url) >> .env
+                echo RUN_DATA_MIGRATION=$(run-data-migration) >> .env
+                echo SOURCE_DATABASE_URL=$(source-database-url) >> .env
+                echo TARGET_DATABASE_URL=$(postgres-database-url) >> .env
+                echo "Environment file created:"
+                cat .env
+
+
+          - task: CopyFiles@2
+            displayName: 'Copy .env to artifacts staging'
+            inputs:
+              Contents: '**'
+              TargetFolder: '$(System.ArtifactsDirectory)'
+
+          - task: PublishBuildArtifacts@1
+            displayName: 'Publish artifact'
+            inputs:
+              PathtoPublish: '$(System.ArtifactsDirectory)'
+              ArtifactName: 'drop'
+              publishLocation: 'Container'
+
+  - stage: Deploy
+    displayName: 'Deploy to VM'
+    dependsOn: Build
+    jobs:
+      - job: Deploy
+        pool:
+          name: Default
+          demands:
+            - Agent.Name -equals stage-cuckoo
+        steps:
+          - checkout: self
+
+          - task: DownloadBuildArtifacts@0
+            inputs:
+              buildType: 'current'
+              downloadType: 'single'
+              artifactName: 'drop'
+              downloadPath: '$(System.ArtifactsDirectory)'
+            displayName: 'Download build artifact'
+
+          - script: |
+                  set -e  # Exit immediately if any command fails
+                  ls
+                  cd /app/backend
+                  echo "Stopping nginx..."
+                  ./deployment-scripts/stop_nginx.sh
+                  echo "Stopping service..."
+                  ./deployment-scripts/stop_service.sh
+                  echo "Cleaning old code..."
+                  ./deployment-scripts/cleanup.sh
+                  echo "Copying new code..."
+                  cp -r $(System.ArtifactsDirectory)/drop/* /app/backend/
+                  cp $(System.ArtifactsDirectory)/drop/.env /app/backend/
+                  echo "Installing dependencies..."
+                  echo "Starting services..."
+                  chmod +x deployment-scripts/*
+                  ./deployment-scripts/start_service.sh
+                  echo "Starting nginx..."
+                  ./deployment-scripts/start_nginx.sh                 
+                  echo "Validating deployment..."
+                  ./deployment-scripts/validate_service.sh
+                  echo "Deployment complete!"
+
+            displayName: 'Deploy code, run migrations, and start services'
+
